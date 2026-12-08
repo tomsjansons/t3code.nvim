@@ -470,7 +470,7 @@ impl Daemon {
                     Op::LaunchWithFiles { .. } => ("launch", true),
                     Op::FetchImage { .. } => ("image fetch", false),
                     Op::Login => ("sign-in", false),
-                    Op::LoginSecrets => ("secrets session", false),
+                    Op::LoginSecrets { .. } => ("secrets session", false),
                     Op::SecretCard { .. } => ("secret card", false),
                     // like a send: a graceful shutdown lets it finish
                     Op::SecretAnswer { .. } => ("secret answer", true),

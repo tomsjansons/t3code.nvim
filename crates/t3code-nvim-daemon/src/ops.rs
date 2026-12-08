@@ -45,7 +45,8 @@ impl OpsCtx {
         envs_nudge: Sender<()>,
         terminals: Arc<dyn crate::term::Terminals>,
     ) -> OpsCtx {
-        let remote: Arc<dyn RemoteFiles> = Arc::new(SshRemoteFiles::new(cfg.cache_dir.clone()));
+        let remote: Arc<dyn RemoteFiles> =
+            Arc::new(SshRemoteFiles { program: cfg.ssh.clone(), ..SshRemoteFiles::new(cfg.cache_dir.clone()) });
         let (fetches, rx) = std::sync::mpsc::channel::<(Corr, Op)>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
         let ctx = OpsCtx { cfg, factory, results, envs_nudge, remote, terminals, fetches: None };
@@ -107,18 +108,18 @@ impl OpsCtx {
                 (r.map(|()| local).map_err(|e| error_info(&e)), vec![])
             }
             Op::Login => (self.login(corr).map_err(|e| error_info(&e)), vec![]),
-            Op::LoginSecrets => (self.login_secrets(), vec![]),
-            Op::SecretCard { thread_id, item_id } => {
-                let r = self.rpc().and_then(|rpc| {
+            Op::LoginSecrets { env } => (self.login_secrets(env.as_ref()), vec![]),
+            Op::SecretCard { env, thread_id, item_id } => {
+                let r = self.rpc(&env).and_then(|rpc| {
                     t3code_nvim_t3rpc::secrets::card(&rpc, &thread_id, &item_id, SECRET_TIMEOUT)
-                        .map_err(|e| rpc_error(t3code_nvim_t3rpc::secrets::GET_TURN_ITEM, e))
+                        .map_err(|e| rpc_error(t3code_nvim_t3rpc::secrets::GET_TURN_ITEM, e, &env))
                 });
                 (r.map(|card| serde_json::to_string(&card).unwrap_or_default()), vec![])
             }
-            Op::SecretAnswer { thread_id, item_id, answer } => {
-                let r = self.rpc().and_then(|rpc| {
+            Op::SecretAnswer { env, thread_id, item_id, answer } => {
+                let r = self.rpc(&env).and_then(|rpc| {
                     t3code_nvim_t3rpc::secrets::answer(&rpc, &thread_id, &item_id, &answer, SECRET_TIMEOUT)
-                        .map_err(|e| rpc_error(t3code_nvim_t3rpc::secrets::ANSWER, e))
+                        .map_err(|e| rpc_error(t3code_nvim_t3rpc::secrets::ANSWER, e, &env))
                 });
                 // the value goes with `answer`, dropped (and zeroed) here
                 drop(answer);
@@ -248,35 +249,62 @@ impl OpsCtx {
         Ok((out, specs.into_iter().map(|s| s.path).collect()))
     }
 
-    /// The RPC client for this machine's T3 with t3code-nvim's own session.
-    fn rpc(&self) -> Result<t3code_nvim_t3rpc::Rpc, ErrorInfo> {
-        let origin = match &self.cfg.rpc_url {
-            Some(u) => u.clone(),
-            None => self.factory.origin().map_err(|e| error_info(&e))?,
-        };
-        let token = std::fs::read_to_string(&self.cfg.rpc_token_file).map(|s| s.trim().to_string()).unwrap_or_default();
+    /// The RPC client for `env`'s T3 with t3code-nvim's own session there: this machine's
+    /// directly, a linked one's through `ssh -W` to where its `server-runtime.json` says it is.
+    fn rpc(&self, env: &t3code_nvim_model::Env) -> Result<t3code_nvim_t3rpc::Rpc, ErrorInfo> {
+        let file = crate::linked::token_file(&self.cfg, env);
+        let token = std::fs::read_to_string(&file).map(|s| s.trim().to_string()).unwrap_or_default();
         if token.is_empty() {
-            return Err(ErrorInfo::new(ErrorKind::NeedSecretsLogin, NO_SESSION));
+            return Err(ErrorInfo::new(ErrorKind::NeedSecretsLogin, no_session(env)));
         }
-        Ok(t3code_nvim_t3rpc::Rpc::new(origin, token))
+        if env.local {
+            let origin = match &self.cfg.rpc_url {
+                Some(u) => u.clone(),
+                None => self.factory.origin().map_err(|e| error_info(&e))?,
+            };
+            return Ok(t3code_nvim_t3rpc::Rpc::new(origin, token));
+        }
+        let host = t3code_nvim_ops::ssh_host(env, &self.cfg.hosts_file);
+        let unreachable =
+            |why: String| ErrorInfo::new(ErrorKind::Transport, format!("{}'s T3 (ssh {host}): {why}", env.label));
+        let runtime = self
+            .remote
+            .run(&host, crate::linked::RUNTIME_SCRIPT, &[], FIND_TIMEOUT)
+            .map_err(|e| unreachable(e.to_string()))?;
+        let (origin, target) = crate::linked::target_of(&runtime).map_err(unreachable)?;
+        let argv = self.remote.tunnel(&host, &target).map_err(|e| unreachable(e.to_string()))?;
+        Ok(t3code_nvim_t3rpc::Rpc::through(origin, token, t3code_nvim_t3rpc::Tunnel { argv }))
     }
 
-    /// `login{secrets}`: a standard session from `t3 auth session issue`, saved (mode 600).
-    fn login_secrets(&self) -> Result<String, ErrorInfo> {
-        let tok =
-            t3code_nvim_t3rpc::issue_token(&self.cfg.t3_cli).map_err(|e| ErrorInfo::new(ErrorKind::Transport, e))?;
-        crate::store::write_atomic(&self.cfg.rpc_token_file, format!("{tok}\n").as_bytes()).map_err(|e| {
-            ErrorInfo::new(
-                ErrorKind::Transport,
-                format!("saving the session to {}: {e}", self.cfg.rpc_token_file.display()),
-            )
-        })?;
-        crate::log!("login: created a T3 session for secret requests ({})", self.cfg.rpc_token_file.display());
+    /// `login{secrets}`: a standard session from `t3 auth session issue`, on this machine or
+    /// over SSH on the linked machine `env`, saved here (mode 600).
+    fn login_secrets(&self, env: Option<&t3code_nvim_model::Env>) -> Result<String, ErrorInfo> {
+        let failed = |e: String| ErrorInfo::new(ErrorKind::Transport, e);
+        let (tok, file, label, there) = match env {
+            None => {
+                let tok = t3code_nvim_t3rpc::issue_token(&self.cfg.t3_cli).map_err(failed)?;
+                (tok, self.cfg.rpc_token_file.clone(), t3code_nvim_t3rpc::LABEL.to_string(), "T3".to_string())
+            }
+            Some(env) => {
+                let host = t3code_nvim_ops::ssh_host(env, &self.cfg.hosts_file);
+                let label = crate::linked::label();
+                let args = t3code_nvim_t3rpc::issue_args(&label);
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let out = self
+                    .remote
+                    .run(&host, crate::linked::T3_SCRIPT, &args, ISSUE_TIMEOUT)
+                    .map_err(|e| failed(format!("`t3 auth session issue` on {} (ssh {host}): {e}", env.label)))?;
+                let tok = t3code_nvim_t3rpc::token_in(&out).map_err(|e| failed(format!("{e} on {}", env.label)))?;
+                (tok, crate::linked::token_file(&self.cfg, env), label, format!("{}'s T3", env.label))
+            }
+        };
+        crate::store::write_atomic(&file, format!("{tok}\n").as_bytes())
+            .map_err(|e| failed(format!("saving the session to {}: {e}", file.display())))?;
+        crate::log!("login: created a session on {there} for secret requests ({})", file.display());
         Ok(format!(
-            "created t3code-nvim's T3 session for secret requests (T3 Settings → Access: \"{}\", {}); saved to {}",
-            t3code_nvim_t3rpc::LABEL,
+            "created t3code-nvim's session on {there} for secret requests (Settings → Access: \"{label}\", {}); saved to {}",
             t3code_nvim_t3rpc::TTL,
-            self.cfg.rpc_token_file.display()
+            file.display()
         ))
     }
 
@@ -298,15 +326,28 @@ impl OpsCtx {
 /// How long a secret card read or answer may take.
 const SECRET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// What to say when there is no session for secret requests.
-const NO_SESSION: &str =
-    "answering secret requests needs t3code-nvim's own T3 session (T3 accepts the MCP sign-in only for MCP)";
+/// How long finding a linked machine's T3 (over SSH) may take.
+const FIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long issuing a session on a linked machine (over SSH) may take.
+const ISSUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// What to say when there is no session for secret requests on `env`.
+fn no_session(env: &t3code_nvim_model::Env) -> String {
+    match env.local {
+        true => "answering secret requests needs t3code-nvim's own T3 session (T3 accepts the MCP sign-in only for MCP)".into(),
+        false => format!(
+            "answering secret requests on {} needs t3code-nvim's own session on that machine's T3 (issued there over ssh)",
+            env.label
+        ),
+    }
+}
 
 /// An RPC failure as the hub wants it: a refused or missing session asks for `login{secrets}`.
-fn rpc_error(method: &str, e: t3code_nvim_t3rpc::RpcError) -> ErrorInfo {
+fn rpc_error(method: &str, e: t3code_nvim_t3rpc::RpcError, env: &t3code_nvim_model::Env) -> ErrorInfo {
     use t3code_nvim_t3rpc::RpcError as E;
     match e {
-        E::Unauthorized(m) => ErrorInfo::new(ErrorKind::NeedSecretsLogin, format!("{NO_SESSION}: {m}")),
+        E::Unauthorized(m) => ErrorInfo::new(ErrorKind::NeedSecretsLogin, format!("{}: {m}", no_session(env))),
         E::Transport(m) => ErrorInfo::new(ErrorKind::Transport, format!("{method}: {m}")),
         E::Failed { message, .. } => {
             ErrorInfo { kind: ErrorKind::T3, tool: Some(method.to_string()), message, mismatch: false }

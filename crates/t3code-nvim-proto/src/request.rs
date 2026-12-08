@@ -106,10 +106,14 @@ pub struct NoParams {}
 /// `login`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Login {
-    /// Instead of T3's OAuth for MCP: create t3code-nvim's own T3 session on this machine
+    /// Instead of T3's OAuth for MCP: create t3code-nvim's own T3 session
     /// (`t3 auth session issue`), which answering secret requests needs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secrets: bool,
+    /// With `secrets`: the environment whose T3 gets the session. A linked machine's is
+    /// issued there over SSH. Absent (or this machine's id): this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 /// `list.sub`.

@@ -104,7 +104,7 @@ function P.message_for(err)
   if kind == "need_login" then
     return msg .. (msg ~= "" and " — " or "") .. "not signed in to T3: run :T3Login (or `t3code-nvim login`)"
   elseif kind == "need_secrets_login" then
-    return msg .. (msg ~= "" and " — " or "") .. "run :T3Login secrets (or `t3code-nvim login --secrets`)"
+    return msg .. (msg ~= "" and " — " or "") .. "run :T3Login secrets in its chat"
   elseif kind == "mode_denied" then
     if msg:find("t3code-nvim login", 1, true) then return msg end
     return msg .. (msg ~= "" and " — " or "") .. "run `t3code-nvim login`, pick Full access"

@@ -2,7 +2,8 @@
 -- :T3 <thread-id> [environment-id]   open a T3 thread here
 -- :T3Answer / :T3Stop / :T3Settle / :T3Open / :T3Verbose / :T3More   act on the chat you're in
 -- :T3Login   sign t3code-nvim in to T3 (opens the approval page)
--- :T3Login secrets   create t3code-nvim's own T3 session for answering secret requests
+-- :T3Login secrets   create t3code-nvim's own T3 session for answering secret requests (in a
+--                     chat: on its machine)
 -- :T3Term [thread]   the thread's terminal session (a Zellij session of shells on its machine)
 -- :T3AskDemo [long]   the question form on fake questions (answers are shown, not sent)
 local cmd = vim.api.nvim_create_user_command

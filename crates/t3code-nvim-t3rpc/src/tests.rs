@@ -1,6 +1,6 @@
 use crate::fake::{fail, success, Fake, GOOD};
 use crate::secrets;
-use crate::{exit_of, Rpc, RpcError};
+use crate::{exit_of, Rpc, RpcError, Tunnel};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -173,4 +173,49 @@ fn issue_token_runs_the_cli() {
     assert!(a.contains("auth session issue --scope orchestration:read --scope orchestration:operate --ttl 30d"), "{a}");
     std::fs::write(&cli, "#!/bin/sh\necho nope >&2\nexit 3\n").unwrap();
     assert!(crate::issue_token(&cli).unwrap_err().contains("nope"));
+}
+
+/// A tunnel to `origin` as `ssh -W` would make one: stdin and stdout bridged to its port.
+fn tunnel_to(origin: &str) -> Tunnel {
+    let port = origin.rsplit(':').next().unwrap();
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}; cat <&3 & exec cat >&3");
+    Tunnel { argv: ["bash", "-c", &script].map(Into::into).into() }
+}
+
+#[test]
+fn through_a_tunnel_the_token_is_the_credential() {
+    let f = Fake::start(Box::new(|_, p| vec![success(json!({"item": card_item(), "echo": p.clone()}))]));
+    // the origin is the server as its own machine sees it: never dialled from here
+    let rpc = Rpc::through("http://127.0.0.1:1", GOOD, tunnel_to(&f.origin));
+    let card = secrets::card(&rpc, "th-1", "item-1", T).unwrap();
+    assert_eq!(card.label, "GitHub token");
+    assert_eq!(*f.tickets.lock().unwrap(), 0, "no ticket round trip");
+    secrets::answer(&rpc, "th-1", "item-1", &SecretAnswer::Decline, T).unwrap();
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+
+    let bad = Rpc::through("http://127.0.0.1:1", "bad", tunnel_to(&f.origin));
+    assert!(matches!(bad.call("x", json!({}), T), Err(RpcError::Unauthorized(_))));
+}
+
+#[test]
+fn a_tunnel_that_fails_says_why() {
+    let argv = ["sh", "-c", "echo 'ssh: Could not resolve hostname devbox' >&2; exit 255"].map(Into::into).into();
+    let rpc = Rpc::through("http://127.0.0.1:1", GOOD, Tunnel { argv });
+    match rpc.call("x", json!({}), T) {
+        Err(RpcError::Transport(m)) => assert!(m.contains("Could not resolve hostname devbox"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    let rpc = Rpc::through("http://127.0.0.1:1", GOOD, Tunnel { argv: vec!["/nonexistent/ssh".into()] });
+    assert!(matches!(rpc.call("x", json!({}), T), Err(RpcError::Transport(m)) if m.contains("/nonexistent/ssh")));
+}
+
+#[test]
+fn issued_tokens_are_the_last_line() {
+    assert_eq!(crate::token_in(b"warming up\n  tok-123  \n\n").unwrap(), "tok-123");
+    assert!(crate::token_in(b"\n").is_err());
+    assert!(crate::token_in(b"two words").is_err());
+    let a = crate::issue_args("lbl");
+    assert_eq!(a[..3], ["auth", "session", "issue"]);
+    assert!(a.windows(2).any(|w| w == ["--label", "lbl"]));
+    assert!(a.windows(2).any(|w| w == ["--scope", "orchestration:operate"]));
 }

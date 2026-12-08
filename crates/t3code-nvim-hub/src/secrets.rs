@@ -1,10 +1,9 @@
 //! `secret.card` and `secret.answer`: an agent's secret request, read and answered through
 //! T3's WebSocket RPC by the daemon's ops (MCP has no way to answer one).
 //!
-//! Only this machine's cards: a linked machine's T3 isn't reachable over the RPC with the
-//! local session (its cards are answered in the T3 app). Which cards are open comes from the
-//! transcript the hub already follows ([`crate::follow::track_secret`]), listed by
-//! `questions`.
+//! A linked machine's cards go to that machine's T3 (the daemon reaches it over SSH). Which
+//! cards are open comes from the transcript the hub already follows
+//! ([`crate::follow::track_secret`]), listed by `questions`.
 use crate::calls::{Call, Reply};
 use crate::io::{ErrorInfo, Op};
 use crate::Hub;
@@ -19,30 +18,13 @@ impl<Tz: TimeZone> Hub<Tz> {
         self.follows.get(key).map(|f| f.secrets.values().cloned().collect()).unwrap_or_default()
     }
 
-    /// Refuse a card this daemon can't reach: one on a linked machine.
-    fn secret_reachable(&self, key: &ThreadKey) -> Result<(), ProtoError> {
-        let env = self.env_of(key.env());
-        if env.local {
-            return Ok(());
-        }
-        Err(ProtoError::new(
-            ErrorKind::BadRequest,
-            format!("secret requests on {} can only be answered in the T3 app (:T3Open): t3code-nvim reaches that machine through MCP, which can't answer them", env.label),
-        ))
-    }
-
     pub(crate) fn secret_card(&mut self, reply: Reply, p: SecretCardParams) {
-        if let Err(e) = self.secret_reachable(&p.key) {
-            return self.reply_err(&reply, e);
-        }
-        let op = Op::SecretCard { thread_id: p.thread_id, item_id: p.item_id.clone() };
+        let env = self.env_of(p.key.env());
+        let op = Op::SecretCard { env, thread_id: p.thread_id, item_id: p.item_id.clone() };
         self.op(op, Call::Secret { reply, key: p.key, item_id: p.item_id, answer: None });
     }
 
     pub(crate) fn secret_answer(&mut self, reply: Reply, p: SecretAnswerParams) {
-        if let Err(e) = self.secret_reachable(&p.key) {
-            return self.reply_err(&reply, e);
-        }
         if let Some(why) = p.answer.problem() {
             return self.reply_err(&reply, ProtoError::bad_request(format!("secret.answer: {why}")));
         }
@@ -50,7 +32,12 @@ impl<Tz: TimeZone> Hub<Tz> {
             SecretAnswer::Decline => "declined",
             SecretAnswer::Save { .. } => "saved",
         };
-        let op = Op::SecretAnswer { thread_id: p.thread_id, item_id: p.item_id.clone(), answer: p.answer };
+        let op = Op::SecretAnswer {
+            env: self.env_of(p.key.env()),
+            thread_id: p.thread_id,
+            item_id: p.item_id.clone(),
+            answer: p.answer,
+        };
         self.op(op, Call::Secret { reply, key: p.key, item_id: p.item_id, answer: Some(done) });
     }
 

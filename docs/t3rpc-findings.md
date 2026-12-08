@@ -189,3 +189,19 @@ as `"Asked the user for <label>: pending."`, without its reason, URL or fields).
   an unknown item, and `answerRequest` for an unknown thread fails `SecretRequestError{reason:
   "load_failed"}`. A bad token, and the MCP token, are refused at the ticket. Probe:
   `cargo run -p t3code-nvim-t3rpc --example probe -- <origin> <token-file> <method> '<payload>'`.
+
+### Linked machines (over SSH)
+
+A linked machine's cards are answered at that machine's T3 (the local server relays threads to
+a link, not `secrets.*`). t3code-nvim reaches it over SSH, as it does for images and terminals,
+rather than through `peerLinks.pairClient` and the relay URL (§3), which would need TLS in the
+client and `access:write` on the local session:
+
+- **Where:** `cat ${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json` over ssh, then
+  `ssh -W 127.0.0.1:<port> <host>` as the connection (one end of a socket pair as its stdin and
+  stdout).
+- **No ticket:** `/ws` falls back to the request's own credential when there's no `wsTicket`
+  (`authenticateWebSocketUpgrade` → `authenticateRequest`), so through the tunnel the upgrade
+  carries `authorization: Bearer <token>` and skips the ticket POST.
+- **Credential:** `t3 auth session issue` run there over ssh (same scopes, label
+  `t3code-nvim on <host> (secret requests)`), kept here as `rpc-token.<environment id>`.

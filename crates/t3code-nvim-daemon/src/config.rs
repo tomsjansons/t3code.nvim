@@ -53,6 +53,8 @@ pub struct DaemonConfig {
     pub t3_settings: PathBuf,
     /// `hosts.json`.
     pub hosts_file: PathBuf,
+    /// The `ssh` that reaches linked machines (image fetches, completions, secret requests).
+    pub ssh: std::ffi::OsString,
     /// `t3code-nvim.toml` (`inbox = [...]`, `[term]`, `[lifecycle]`).
     pub config_file: PathBuf,
     /// `T3CODE_NVIM_TERM_PREFIX`: overrides `[term] prefix` (tests keep their sessions `t3nt-*`).
@@ -176,6 +178,7 @@ impl DaemonConfig {
             server_url: None,
             t3_settings: cache_dir.join("t3-settings.json"),
             hosts_file: cache_dir.join("hosts.json"),
+            ssh: "ssh".into(),
             config_file: cache_dir.join("t3code-nvim.toml"),
             term_prefix: None,
             spool_dir: cache_dir.join("spool"),

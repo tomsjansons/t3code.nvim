@@ -12,6 +12,11 @@
 //! *standard* client session: a bearer token from `t3 auth session issue` on the server's
 //! machine ([`issue_token`]). t3code-nvim keeps it apart from the MCP token.
 //!
+//! **Linked machines.** Their T3 is reached through a [`Tunnel`] (`ssh -W` to its local port),
+//! with a session issued on that machine (over ssh, [`issue_args`]). Through a tunnel the
+//! upgrade carries the bearer token itself (T3 accepts it on `/ws` as on any request), so
+//! there's no ticket round trip.
+//!
 //! [`Rpc::call`] is one connection per call: the calls are rare (a person answering a card)
 //! and a connection kept open would need its own heartbeats and reconnects for nothing.
 //!
@@ -24,8 +29,12 @@ pub mod fake;
 mod tests;
 
 use serde_json::{json, Value};
-use std::io::ErrorKind as IoKind;
+use std::ffi::OsString;
+use std::io::{ErrorKind as IoKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tungstenite::{client::IntoClientRequest, Message, WebSocket};
 
@@ -60,16 +69,27 @@ pub type R<T> = Result<T, RpcError>;
 /// One T3 server and the token to use there.
 #[derive(Clone)]
 pub struct Rpc {
-    /// `http://host:port` (no trailing slash). Only plain `http://` (the local server).
+    /// `http://host:port` (no trailing slash). Only plain `http://`: the local server, or a
+    /// linked one's as seen from its own machine (through [`Rpc::tunnel`]).
     pub origin: String,
     /// A standard client session's bearer token.
     pub token: String,
+    /// How to reach `origin` when it isn't reachable from here (a linked machine's).
+    pub tunnel: Option<Tunnel>,
 }
 
 impl std::fmt::Debug for Rpc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Rpc").field("origin", &self.origin).finish_non_exhaustive()
+        f.debug_struct("Rpc").field("origin", &self.origin).field("tunnel", &self.tunnel).finish_non_exhaustive()
     }
+}
+
+/// A command whose stdin and stdout are a byte stream to the server, such as
+/// `ssh -W 127.0.0.1:3773 host`. It gets one end of a socket pair as both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tunnel {
+    /// The program and its arguments.
+    pub argv: Vec<OsString>,
 }
 
 /// The id of the one request a connection makes.
@@ -78,7 +98,12 @@ const REQ: &str = "1";
 impl Rpc {
     /// A client for `origin` with `token`.
     pub fn new(origin: impl Into<String>, token: impl Into<String>) -> Rpc {
-        Rpc { origin: origin.into().trim_end_matches('/').to_string(), token: token.into() }
+        Rpc { origin: origin.into().trim_end_matches('/').to_string(), token: token.into(), tunnel: None }
+    }
+
+    /// A client for `origin` (as its own machine sees it) through `tunnel`.
+    pub fn through(origin: impl Into<String>, token: impl Into<String>, tunnel: Tunnel) -> Rpc {
+        Rpc { tunnel: Some(tunnel), ..Rpc::new(origin, token) }
     }
 
     /// Call `method` with `payload` and wait up to `timeout` for its result (`Success`'s
@@ -93,13 +118,21 @@ impl Rpc {
             .strip_prefix("http://")
             .ok_or_else(|| RpcError::Transport(format!("{}: only http:// T3 servers are supported", self.origin)))?
             .to_string();
-        let ticket = self.ticket(left(deadline)?)?;
-        let mut ws = connect(&host, &ticket, deadline)?;
         let req = json!({"_tag": "Request", "id": REQ, "tag": method, "payload": payload, "headers": []});
-        let out = send(&mut ws, &req).and_then(|()| wait_exit(&mut ws, deadline));
-        let _ = ws.close(None);
-        let _ = ws.flush();
-        out
+        let Some(tunnel) = &self.tunnel else {
+            let ticket = self.ticket(left(deadline)?)?;
+            let url = format!("{}&wsTicket={ticket}", ws_url(&host));
+            return exchange(Conn::Tcp(tcp(&host, deadline)?), &url, None, &req, deadline);
+        };
+        let (sock, mut running) = tunnel.open(deadline)?;
+        match exchange(Conn::Unix(sock), &ws_url(&host), Some(self.token.trim()), &req, deadline) {
+            // a broken tunnel shows as a closed connection: what it said is the better reason
+            Err(RpcError::Transport(m)) => Err(RpcError::Transport(match running.stderr() {
+                Some(why) => format!("{why} ({m})"),
+                None => m,
+            })),
+            other => other,
+        }
     }
 
     /// A WebSocket ticket (`/api/auth/websocket-ticket/rpc`, the unscoped route on older
@@ -140,7 +173,12 @@ fn left(deadline: Instant) -> R<Duration> {
     Ok(d)
 }
 
-fn connect(host: &str, ticket: &str, deadline: Instant) -> R<WebSocket<TcpStream>> {
+/// `/ws` on `host`, without a ticket.
+fn ws_url(host: &str) -> String {
+    format!("ws://{host}/ws?orchestrationProtocol=2&clientSurface=cli&clientDeviceType=desktop&clientOs=linux")
+}
+
+fn tcp(host: &str, deadline: Instant) -> R<TcpStream> {
     let addr = host
         .to_socket_addrs()
         .map_err(|e| RpcError::Transport(format!("{host}: {e}")))?
@@ -153,9 +191,28 @@ fn connect(host: &str, ticket: &str, deadline: Instant) -> R<WebSocket<TcpStream
         .set_read_timeout(t)
         .and_then(|()| stream.set_write_timeout(t))
         .map_err(|e| RpcError::Transport(e.to_string()))?;
-    let url = format!("ws://{host}/ws?orchestrationProtocol=2&wsTicket={ticket}&clientSurface=cli&clientDeviceType=desktop&clientOs=linux");
-    let req = url.into_client_request().map_err(|e| RpcError::Protocol(format!("websocket request: {e}")))?;
-    let (ws, _) = tungstenite::client(req, stream).map_err(|e| match e {
+    Ok(stream)
+}
+
+/// One request on `conn`: the handshake (`bearer` in an `authorization` header), the request,
+/// its `Exit`.
+fn exchange(conn: Conn, url: &str, bearer: Option<&str>, req: &Value, deadline: Instant) -> R<Value> {
+    let mut ws = handshake(conn, url, bearer)?;
+    let out = send(&mut ws, req).and_then(|()| wait_exit(&mut ws, deadline));
+    let _ = ws.close(None);
+    let _ = ws.flush();
+    out
+}
+
+fn handshake(conn: Conn, url: &str, bearer: Option<&str>) -> R<WebSocket<Conn>> {
+    let mut req = url.into_client_request().map_err(|e| RpcError::Protocol(format!("websocket request: {e}")))?;
+    if let Some(tok) = bearer {
+        let v = format!("Bearer {tok}")
+            .parse()
+            .map_err(|_| RpcError::Unauthorized("t3code-nvim's T3 session is not a usable token".into()))?;
+        req.headers_mut().insert("authorization", v);
+    }
+    let (ws, _) = tungstenite::client(req, conn).map_err(|e| match e {
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))
             if matches!(r.status().as_u16(), 401 | 403) =>
         {
@@ -169,12 +226,104 @@ fn connect(host: &str, ticket: &str, deadline: Instant) -> R<WebSocket<TcpStream
     Ok(ws)
 }
 
-fn send(ws: &mut WebSocket<TcpStream>, v: &Value) -> R<()> {
+/// The stream a call runs on: TCP to the server, or our end of a [`Tunnel`]'s socket pair.
+enum Conn {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Conn {
+    fn set_read_timeout(&self, t: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Conn::Tcp(s) => s.set_read_timeout(t),
+            Conn::Unix(s) => s.set_read_timeout(t),
+        }
+    }
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Tcp(s) => s.read(buf),
+            Conn::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Tcp(s) => s.write(buf),
+            Conn::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Tcp(s) => s.flush(),
+            Conn::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// A [`Tunnel`]'s command while it runs (stopped when dropped).
+struct Running(Child);
+
+impl Tunnel {
+    /// Start the command on one end of a socket pair; the other end is ours.
+    fn open(&self, deadline: Instant) -> R<(UnixStream, Running)> {
+        let Some((prog, args)) = self.argv.split_first() else {
+            return Err(RpcError::Transport("no tunnel command".into()));
+        };
+        let io = |e: std::io::Error| RpcError::Transport(format!("tunnel: {e}"));
+        let (ours, theirs) = UnixStream::pair().map_err(io)?;
+        let theirs_out = theirs.try_clone().map_err(io)?;
+        // the command, holding their end, is dropped once spawned: we must see EOF when the
+        // tunnel ends
+        let child = Command::new(prog)
+            .args(args)
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::from(OwnedFd::from(theirs_out)))
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| RpcError::Transport(format!("could not run {}: {e}", prog.to_string_lossy())))?;
+        let running = Running(child);
+        let t = Some(left(deadline)?);
+        ours.set_read_timeout(t).and_then(|()| ours.set_write_timeout(t)).map_err(io)?;
+        Ok((ours, running))
+    }
+}
+
+impl Running {
+    /// What the command put on stderr, once it ends (it gets a moment to, then is stopped).
+    fn stderr(&mut self) -> Option<String> {
+        let until = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < until && matches!(self.0.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let mut err = String::new();
+        self.0.stderr.take()?.read_to_string(&mut err).ok()?;
+        let err = err.trim();
+        (!err.is_empty()).then(|| short(&Value::from(err)))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
+fn send(ws: &mut WebSocket<Conn>, v: &Value) -> R<()> {
     ws.send(Message::text(v.to_string())).map_err(|e| RpcError::Transport(format!("websocket: {e}")))
 }
 
 /// Read until our request's `Exit`, acknowledging chunks on the way.
-fn wait_exit(ws: &mut WebSocket<TcpStream>, deadline: Instant) -> R<Value> {
+fn wait_exit(ws: &mut WebSocket<Conn>, deadline: Instant) -> R<Value> {
     loop {
         let t = left(deadline)?;
         ws.get_ref().set_read_timeout(Some(t)).map_err(|e| RpcError::Transport(e.to_string()))?;
@@ -291,17 +440,33 @@ pub fn t3_cli(t3_home: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// The arguments for `t3` that issue t3code-nvim's session, shown in T3's Settings → Access
+/// as `label`.
+pub fn issue_args(label: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["auth", "session", "issue"].map(String::from).into();
+    for s in SCOPES {
+        a.extend(["--scope".into(), s.into()]);
+    }
+    a.extend(["--ttl", TTL, "--label", label, "--token-only", "--log-level", "error"].map(String::from));
+    a
+}
+
+/// The token in what `t3 auth session issue --token-only` printed (its last non-blank line).
+pub fn token_in(stdout: &[u8]) -> Result<String, String> {
+    let out = String::from_utf8_lossy(stdout);
+    let tok = out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("");
+    if tok.is_empty() || tok.contains(char::is_whitespace) {
+        return Err("`t3 auth session issue` printed no token".into());
+    }
+    Ok(tok.to_string())
+}
+
 /// Issue a standard client session on this machine's T3 (`t3 auth session issue`, which
 /// writes T3's own database: no browser, no network) and return its bearer token. It shows
 /// in T3's Settings → Access as [`LABEL`], where it can be revoked.
 pub fn issue_token(cli: &std::path::Path) -> Result<String, String> {
-    let mut cmd = std::process::Command::new(cli);
-    cmd.args(["auth", "session", "issue"]);
-    for s in SCOPES {
-        cmd.args(["--scope", s]);
-    }
-    cmd.args(["--ttl", TTL, "--label", LABEL, "--token-only", "--log-level", "error"]);
-    cmd.stdin(std::process::Stdio::null());
+    let mut cmd = Command::new(cli);
+    cmd.args(issue_args(LABEL)).stdin(Stdio::null());
     let out = cmd.output().map_err(|e| format!("running {}: {e}", cli.display()))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -312,10 +477,5 @@ pub fn issue_token(cli: &std::path::Path) -> Result<String, String> {
             if err.is_empty() { String::new() } else { format!(": {err}") }
         ));
     }
-    let tok =
-        String::from_utf8_lossy(&out.stdout).lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
-    if tok.is_empty() || tok.contains(char::is_whitespace) {
-        return Err("`t3 auth session issue` printed no token".into());
-    }
-    Ok(tok)
+    token_in(&out.stdout)
 }

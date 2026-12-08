@@ -700,3 +700,76 @@ fn a_secret_card_is_answered_over_the_rpc_and_the_value_stays_out_of_files() {
         assert!(!String::from_utf8_lossy(&bytes).contains(VALUE), "{} holds the secret", path.display());
     }
 }
+
+#[test]
+fn a_linked_machines_secret_card_is_answered_through_ssh() {
+    use t3code_nvim_t3rpc::fake::{success, Fake, GOOD};
+    let fx = Fixture::new(vec![]);
+    let rpc = Fake::start(Box::new(|tag, p| match tag {
+        "orchestration.getTurnItem" => vec![success(json!({"item": {"id": p["itemId"], "type": "secret_request",
+            "label": "Deploy key", "reason": "on the box", "secretStatus": "pending"}}))],
+        _ => vec![success(Value::Null)],
+    }));
+    let port = rpc.origin.rsplit(':').next().unwrap().to_string();
+    // the linked machine: its T3 home, with where T3 listens and a `t3` that issues a session
+    let home = fx.path("remote-t3");
+    std::fs::create_dir_all(home.join("userdata")).unwrap();
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(home.join("userdata/server-runtime.json"), format!(r#"{{"port": {port}}}"#)).unwrap();
+    let t3_args = fx.path("t3-args");
+    let exe = |p: &std::path::Path, body: String| {
+        std::fs::write(p, body).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    exe(&home.join("bin/t3"), format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho {GOOD}\n", t3_args.display()));
+    // `ssh`: runs the command "there" (with that T3 home), or bridges `-W` to the fake RPC
+    let ssh_log = fx.path("ssh-log");
+    let ssh = fx.path("ssh");
+    exe(
+        &ssh,
+        format!(
+            r#"#!/bin/bash
+w=""
+while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; -W) w=$2; shift 2;; --) shift; break;; *) shift;; esac; done
+echo "host=$1 w=$w" >> '{log}'
+if [ -n "$w" ]; then exec 3<>"/dev/tcp/${{w%:*}}/${{w##*:}}"; cat <&3 & exec cat >&3; fi
+T3CODE_HOME='{home}' exec sh -c "$2"
+"#,
+            log = ssh_log.display(),
+            home = home.display()
+        ),
+    );
+    let (d, _) = start_with(&fx, |c| c.ssh = ssh.into_os_string());
+    let mut c = client(&fx, Role::Main);
+    let ask = json!({"key": "R:t1", "item_id": "card-1", "thread_id": "t1"});
+
+    // no session there yet: asked for one, naming the machine
+    match c.call("secret.card", ask.clone(), T) {
+        Err(t3code_nvim_daemon::ClientError::Proto(e)) => {
+            assert_eq!(e.kind, t3code_nvim_proto::ErrorKind::NeedSecretsLogin);
+            assert!(e.message.contains("on R"), "{}", e.message);
+        }
+        r => panic!("{r:?}"),
+    }
+    c.call("login", json!({"secrets": true, "env": "R"}), T).unwrap();
+    let token_file = fx.cache().join("rpc-token.R");
+    assert_eq!(std::fs::read_to_string(&token_file).unwrap().trim(), GOOD);
+    assert!(!fx.cache().join("rpc-token").exists(), "this machine's session is untouched");
+    let args = std::fs::read_to_string(&t3_args).unwrap();
+    assert!(args.starts_with("auth\nsession\nissue\n"), "{args}");
+    assert!(args.contains("t3code-nvim on "), "{args}");
+
+    let card = c.call("secret.card", ask, T).unwrap();
+    assert_eq!((card.st("label"), card.st("reason")), ("Deploy key", "on the box"));
+    let answer = json!({"key": "R:t1", "item_id": "card-1", "thread_id": "t1", "answer": {"type": "decline"}});
+    assert_eq!(c.call("secret.answer", answer, T).unwrap(), json!({}));
+    let tags: Vec<String> = rpc.requests.lock().unwrap().iter().map(|(t, _)| t.clone()).collect();
+    assert_eq!(tags, ["orchestration.getTurnItem", "secrets.answerRequest"]);
+    assert_eq!(*rpc.tickets.lock().unwrap(), 0);
+    let log = std::fs::read_to_string(&ssh_log).unwrap();
+    assert!(log.lines().all(|l| l.starts_with("host=R ")), "{log}");
+    assert!(log.contains(&format!("w=127.0.0.1:{port}")), "{log}");
+
+    d.stop(true);
+    d.join();
+}

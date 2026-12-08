@@ -21,8 +21,9 @@ pub fn op_timeout(op: &Op) -> Duration {
         Op::SendWithFiles { .. } | Op::LaunchWithFiles { .. } => Duration::from_secs(300),
         Op::FetchImage { .. } => Duration::from_secs(120),
         Op::Login => Duration::from_secs(900),
-        Op::LoginSecrets => Duration::from_secs(60),
-        Op::SecretCard { .. } | Op::SecretAnswer { .. } => Duration::from_secs(30),
+        Op::LoginSecrets { .. } => Duration::from_secs(60),
+        // a linked machine's: the SSH round trip that finds its T3 first
+        Op::SecretCard { .. } | Op::SecretAnswer { .. } => Duration::from_secs(45),
         Op::TermOpen { .. } => Duration::from_secs(30),
         Op::Complete { .. } => Duration::from_secs(20),
     }
