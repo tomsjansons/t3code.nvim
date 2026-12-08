@@ -27,6 +27,13 @@ pub trait RemoteFiles: Send + Sync {
         let _ = (host, script, args, timeout);
         Err(T3Error::Transport("running commands there isn't supported".into()))
     }
+
+    /// The command (program first) whose stdin and stdout reach `target` (`addr:port`) as
+    /// `host` sees it: `ssh -W target host`.
+    fn tunnel(&self, host: &str, target: &str) -> R<Vec<OsString>> {
+        let _ = (host, target);
+        Err(T3Error::Transport("tunnels there aren't supported".into()))
+    }
 }
 
 /// `sh -c script t3 args…` as one shell command line.
@@ -77,13 +84,20 @@ impl SshRemoteFiles {
     /// The `ssh` command that runs `remote_cmd` on `host` (after `--`, so a host can never be
     /// read as an option; [`check_host`] refuses ones that look like options anyway).
     pub fn command(&self, host: &str, remote_cmd: &str) -> Command {
+        let mut c = Command::new(&self.program);
+        c.args(self.options()).args(["--", host, remote_cmd]);
+        c
+    }
+
+    /// The options every connection takes: never prompt, and share one connection.
+    fn options(&self) -> Vec<OsString> {
         let ctl = self.control_dir.join("ssh-%C");
         let _ = std::fs::create_dir_all(&self.control_dir);
-        let mut c = Command::new(&self.program);
-        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto", "-o"])
-            .arg(format!("ControlPath={}", ctl.display()))
-            .args(["-o", "ControlPersist=120", "--", host, remote_cmd]);
-        c
+        let mut o: Vec<OsString> =
+            ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto", "-o"].map(Into::into).into();
+        o.push(format!("ControlPath={}", ctl.display()).into());
+        o.extend(["-o", "ControlPersist=120"].map(Into::into));
+        o
     }
 }
 
@@ -120,6 +134,14 @@ pub fn check_host(host: &str) -> R<()> {
 }
 
 impl RemoteFiles for SshRemoteFiles {
+    fn tunnel(&self, host: &str, target: &str) -> R<Vec<OsString>> {
+        check_host(host)?;
+        let mut argv = vec![self.program.clone()];
+        argv.extend(self.options());
+        argv.extend(["-W", target, "--", host].map(Into::into));
+        Ok(argv)
+    }
+
     fn run(&self, host: &str, script: &str, args: &[&str], timeout: Duration) -> R<Vec<u8>> {
         check_host(host)?;
         output_of(self.command(host, &sh_command(script, args)), timeout, host)

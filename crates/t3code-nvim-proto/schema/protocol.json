@@ -277,7 +277,7 @@
         },
         {
           "const": "need_secrets_login",
-          "description": "Answering a secret request needs t3code-nvim's own T3 session (T3's WebSocket RPC\nrefuses the MCP sign-in), and there is none or T3 refused it; send `login{secrets}`.",
+          "description": "Answering a secret request needs t3code-nvim's own T3 session (T3's WebSocket RPC\nrefuses the MCP sign-in) on the thread's machine, and there is none or T3 refused it;\nsend `login{secrets, env}`.",
           "type": "string"
         }
       ]
@@ -890,8 +890,15 @@
     "Login": {
       "description": "`login`.",
       "properties": {
+        "env": {
+          "description": "With `secrets`: the environment whose T3 gets the session. A linked machine's is\nissued there over SSH. Absent (or this machine's id): this machine.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "secrets": {
-          "description": "Instead of T3's OAuth for MCP: create t3code-nvim's own T3 session on this machine\n(`t3 auth session issue`), which answering secret requests needs.",
+          "description": "Instead of T3's OAuth for MCP: create t3code-nvim's own T3 session\n(`t3 auth session issue`), which answering secret requests needs.",
           "type": "boolean"
         }
       },

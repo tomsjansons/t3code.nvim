@@ -10,8 +10,9 @@
 --   d     decline (the agent goes on without it)      q  later (A asks again)
 --
 -- T3 answers these over its WebSocket RPC, which refuses t3code-nvim's MCP sign-in, so the
--- daemon uses a session of its own (`login{secrets}`, `t3code-nvim login --secrets`). Without
--- one you are offered to create it first.
+-- daemon uses a session of its own (`login{secrets}`, `t3code-nvim login --secrets`), one per
+-- machine: a linked machine's card goes to that machine's T3 over ssh, with a session issued
+-- there. Without one you are offered to create it first.
 local proto = require("t3.proto")
 
 local S = {}
@@ -101,19 +102,24 @@ function S.prompt(card)
   return { type = "save", values = values }
 end
 
---- Run `call(done)`; if the daemon says it has no session for secrets, offer to create one
---- and run it again. `done(err, res)` gets the final outcome.
-function S.with_session(client, call, done)
+--- Run `call(done)`; if the daemon says it has no session for secrets on the machine of `key`'s
+--- thread, offer to create one there and run it again. `done(err, res)` gets the final outcome.
+function S.with_session(client, key, call, done)
   call(function(err, res)
     if not (err and err.kind == "need_secrets_login") then return done(err, res) end
+    -- the daemon says which machine's T3 wants one (this one's, or a linked one's over ssh)
+    local why = tostring(err.message or "")
+    if why == "" then why = "answering secret requests needs t3code-nvim's own T3 session" end
     local ok = S.confirm(
-      "Answering secret requests needs t3code-nvim's own T3 session (T3 accepts its usual sign-in only for MCP). "
-        .. "Create one on this machine now? It lasts 30 days and is listed in T3 Settings → Access.",
+      why:sub(1, 1):upper()
+        .. why:sub(2)
+        .. ".\n\nCreate it now? It lasts 30 days and is listed in that T3's Settings → Access.",
       "&Create\n&Not now",
       1
     )
     if ok ~= 1 then return done(err) end
-    client:request("login", { secrets = true }, function(lerr)
+    local env = proto.split_key(key)
+    client:request("login", { secrets = true, env = env }, function(lerr)
       if lerr then return done(lerr) end
       call(done)
     end, { timeout_ms = 90 * 1000 })
@@ -156,6 +162,7 @@ function S.card(chat, card, next)
     busy = true
     S.with_session(
       chat.client,
+      chat.key,
       function(cb) chat.client:request("secret.answer", vim.tbl_extend("force", key, { answer = answer }), cb) end,
       function(err)
         busy = false
@@ -214,14 +221,19 @@ function S.run(chat, asks)
     local ask = asks[i]
     if not ask then return end
     local params = { key = chat.key, item_id = ask.item_id, thread_id = ask.thread_id }
-    S.with_session(chat.client, function(cb) chat.client:request("secret.card", params, cb) end, function(err, card)
-      if err then return notify("secret: " .. proto.message_for(err), vim.log.levels.ERROR) end
-      if card.status ~= "pending" then
-        notify('"' .. (card.label or "secret") .. '" was already ' .. tostring(card.status))
-        return next_one()
+    S.with_session(
+      chat.client,
+      chat.key,
+      function(cb) chat.client:request("secret.card", params, cb) end,
+      function(err, card)
+        if err then return notify("secret: " .. proto.message_for(err), vim.log.levels.ERROR) end
+        if card.status ~= "pending" then
+          notify('"' .. (card.label or "secret") .. '" was already ' .. tostring(card.status))
+          return next_one()
+        end
+        S.card(chat, card, function() vim.schedule(next_one) end)
       end
-      S.card(chat, card, function() vim.schedule(next_one) end)
-    end)
+    )
   end
   next_one()
 end

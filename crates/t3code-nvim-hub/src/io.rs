@@ -220,12 +220,18 @@ pub enum Op {
     /// Run T3's OAuth sign-in. The URL comes back as an [`InputKind::OpsNote`], the outcome
     /// as the result.
     Login,
-    /// Create t3code-nvim's own T3 session on this machine (`t3 auth session issue`), which
-    /// answering secret requests needs, and save it. Answers with the note to show.
-    LoginSecrets,
+    /// Create t3code-nvim's own T3 session (`t3 auth session issue`), which answering secret
+    /// requests needs, and save it: on this machine, or over SSH on the linked machine `env`.
+    /// Answers with the note to show.
+    LoginSecrets {
+        /// The linked machine; `None` for this one.
+        env: Option<Env>,
+    },
     /// Read a secret card over T3's RPC (`orchestration.getTurnItem`). Answers with a
-    /// `t3code_nvim_proto::secret::SecretCard` as JSON text. This machine's T3 only.
+    /// `t3code_nvim_proto::secret::SecretCard` as JSON text.
     SecretCard {
+        /// The machine whose T3 has it (a linked one is reached over SSH).
+        env: Env,
         /// The card's thread.
         thread_id: String,
         /// The card's item.
@@ -234,6 +240,8 @@ pub enum Op {
     /// Answer a secret card over T3's RPC (`secrets.answerRequest`). Answers with `""`.
     /// The value is a `Secret`: it never prints, so this op can be logged like any other.
     SecretAnswer {
+        /// The machine whose T3 has it.
+        env: Env,
         /// The card's thread.
         thread_id: String,
         /// The card's item.

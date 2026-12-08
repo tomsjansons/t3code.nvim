@@ -672,7 +672,11 @@ T.test("a secret card: a session is offered first, the value is read masked and 
   end)
   local function need()
     return nil,
-      { code = proto.CODES.need_secrets_login, message = "no session", data = { kind = "need_secrets_login" } }
+      {
+        code = proto.CODES.need_secrets_login,
+        message = "answering secret requests needs t3code-nvim's own T3 session",
+        data = { kind = "need_secrets_login" },
+      }
   end
   fake:on("secret.card", function(p)
     if not has_session then return need() end
@@ -706,7 +710,7 @@ T.test("a secret card: a session is offered first, the value is read masked and 
   t3.command("answer")
   -- no session: offered, created, the card read again
   T.wait(function() return #fake:got("secret.card") == 2 end, "the card, after the login")
-  T.eq(fake:got("login")[1].params, { secrets = true })
+  T.eq(fake:got("login")[1].params, { secrets = true, env = "L" })
   T.match(confirms[1], "own T3 session")
   -- the card float shows what it is for; the value isn't in it
   T.wait(function() return vim.api.nvim_win_get_config(0).relative ~= "" end, "the card float")

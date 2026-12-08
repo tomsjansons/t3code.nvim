@@ -1,5 +1,6 @@
 //! An in-process fake T3 for the tests: the ticket route and `/ws` on one port, the RPC
-//! answered by a closure.
+//! answered by a closure. `/ws` takes a ticket, or the token itself as a bearer header (as
+//! through a tunnel).
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,6 +16,8 @@ pub struct Fake {
     pub requests: Arc<Mutex<Vec<(String, Value)>>>,
     /// Every other message received (`Ack`s).
     pub others: Arc<Mutex<Vec<Value>>>,
+    /// How many tickets were asked for.
+    pub tickets: Arc<Mutex<usize>>,
 }
 
 /// The token the fake accepts.
@@ -26,19 +29,28 @@ impl Fake {
         let origin = format!("http://{}", l.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(vec![]));
         let others = Arc::new(Mutex::new(vec![]));
+        let tickets = Arc::new(Mutex::new(0));
         let handler = Arc::new(handler);
-        let (r, o) = (requests.clone(), others.clone());
+        let (r, o, t) = (requests.clone(), others.clone(), tickets.clone());
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
-                let (r, o, h) = (r.clone(), o.clone(), handler.clone());
-                std::thread::spawn(move || serve(s, &r, &o, &h));
+                let (r, o, t, h) = (r.clone(), o.clone(), t.clone(), handler.clone());
+                std::thread::spawn(move || serve(s, &r, &o, &t, &h));
             }
         });
-        Fake { origin, requests, others }
+        Fake { origin, requests, others, tickets }
     }
 }
 
-fn serve(mut s: TcpStream, reqs: &Mutex<Vec<(String, Value)>>, others: &Mutex<Vec<Value>>, h: &Handler) {
+// the handshake's refusal is an HTTP response, as tungstenite takes it
+#[allow(clippy::result_large_err)]
+fn serve(
+    mut s: TcpStream,
+    reqs: &Mutex<Vec<(String, Value)>>,
+    others: &Mutex<Vec<Value>>,
+    tickets: &Mutex<usize>,
+    h: &Handler,
+) {
     let mut first = [0u8; 4];
     if s.peek(&mut first).is_err() {
         return;
@@ -51,6 +63,7 @@ fn serve(mut s: TcpStream, reqs: &Mutex<Vec<(String, Value)>>, others: &Mutex<Ve
             head.push(b[0]);
         }
         let head = String::from_utf8_lossy(&head).to_lowercase();
+        *tickets.lock().unwrap() += 1;
         let ok = head.contains(&format!("authorization: bearer {}", GOOD.to_lowercase()));
         let (status, body) = if ok {
             ("200 OK", json!({"ticket": "tkt", "expiresAt": "x"}).to_string())
@@ -60,17 +73,16 @@ fn serve(mut s: TcpStream, reqs: &Mutex<Vec<(String, Value)>>, others: &Mutex<Ve
         let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         return;
     }
-    let mut ticket_ok = false;
     let ws = tungstenite::accept_hdr(s, |req: &tungstenite::handshake::server::Request, resp| {
         let q = req.uri().query().unwrap_or("");
-        ticket_ok = q.contains("wsTicket=tkt") && q.contains("orchestrationProtocol=2");
-        Ok(resp)
+        let bearer =
+            req.headers().get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {GOOD}"));
+        if q.contains("orchestrationProtocol=2") && (q.contains("wsTicket=tkt") || bearer) {
+            return Ok(resp);
+        }
+        Err(tungstenite::http::Response::builder().status(401).body(None).unwrap())
     });
     let Ok(mut ws) = ws else { return };
-    if !ticket_ok {
-        let _ = ws.close(None);
-        return;
-    }
     while let Ok(m) = ws.read() {
         let Message::Text(t) = m else { continue };
         let v: Value = serde_json::from_str(t.as_str()).unwrap();

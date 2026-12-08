@@ -488,7 +488,8 @@ pub(crate) fn request() -> impl Strategy<Value = Request> {
             .prop_map(|(k, ssh_auth_sock)| Request::TermOpen(crate::request::TermOpen { key: k.key, ssh_auth_sock })),
         (k(), prop_oneof![Just(crate::request::CompleteWhat::Files), Just(crate::request::CompleteWhat::Commands)])
             .prop_map(|(key, what)| Request::Complete(crate::request::Complete { key, what })),
-        any::<bool>().prop_map(|secrets| Request::Login(crate::request::Login { secrets })),
+        (any::<bool>(), prop::option::of(s()))
+            .prop_map(|(secrets, env)| Request::Login(crate::request::Login { secrets, env })),
         Just(Request::Status(NoParams {})),
         any::<bool>().prop_map(|graceful| Request::Shutdown(Shutdown { graceful })),
         (k(), s(), s()).prop_map(|(key, item_id, thread_id)| Request::SecretCard(crate::secret::SecretCardParams {

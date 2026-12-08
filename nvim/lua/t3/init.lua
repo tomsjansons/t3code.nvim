@@ -387,11 +387,14 @@ function more_at_top(chat)
 end
 
 --- :T3Login: the daemon runs T3's sign-in; its URL (an `info` event) opens in the browser.
---- :T3Login secrets: instead, create t3code-nvim's own T3 session on this machine, which
---- answering secret requests needs (no browser).
+--- :T3Login secrets: instead, create t3code-nvim's own T3 session, which answering secret
+--- requests needs (no browser): on this machine, or from a chat, on its thread's machine (a
+--- linked one's is issued there over ssh).
 function M.login(what)
   if what == "secrets" then
-    return conn():request("login", { secrets = true }, function(err)
+    local chat = chats[vim.api.nvim_get_current_buf()]
+    local env = chat and chat.key and proto.split_key(chat.key) or nil
+    return conn():request("login", { secrets = true, env = env }, function(err)
       if err then vim.notify("t3: login: " .. proto.message_for(err), vim.log.levels.ERROR) end
     end, { timeout_ms = 90 * 1000 })
   end

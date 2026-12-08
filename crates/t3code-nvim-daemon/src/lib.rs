@@ -24,6 +24,7 @@ pub mod client;
 pub mod config;
 mod conn;
 pub mod inbox;
+pub mod linked;
 pub mod ops;
 mod pool;
 pub mod process;

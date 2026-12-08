@@ -116,7 +116,10 @@ impl<Tz: TimeZone> Hub<Tz> {
             Request::TermOpen(p) => self.term_open(reply, p.key, p.ssh_auth_sock),
             Request::Complete(p) => self.complete(reply, p.key, p.what),
             Request::Login(p) => {
-                let op = if p.secrets { Op::LoginSecrets } else { Op::Login };
+                let op = match p.secrets {
+                    true => Op::LoginSecrets { env: p.env.map(|id| self.env_of(&id)).filter(|e| !e.local) },
+                    false => Op::Login,
+                };
                 self.op(op, crate::calls::Call::Login { reply });
             }
             Request::SecretCard(p) => self.secret_card(reply, p),

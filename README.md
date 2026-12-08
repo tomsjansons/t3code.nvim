@@ -8,7 +8,7 @@ and web clients (T3 Connect) keep working unchanged. `t3code-nvim` is one more c
 | API | the local server's MCP endpoint (`/mcp`), the same one the `t3` CLI and T3 agents use |
 | other machines | every linked environment (`t3 environment list`) through that same API |
 | sign-in | `t3code-nvim login` (or `:T3Login`): T3's own approval page for outside MCP clients (OAuth). Pick **Full access**, or messages to full-access threads are refused. Lasts 30 days; t3code-nvim asks again when it expires. Token in `~/.config/t3code-nvim/token` (mode 600) |
-| secret requests | answered over T3's WebSocket RPC (the one the T3 apps use), which refuses the MCP sign-in, so t3code-nvim keeps a second, narrower session for it: `t3code-nvim login --secrets` (or `:T3Login secrets`, or just say yes when asked). See *Secret requests* |
+| secret requests | answered over T3's WebSocket RPC (the one the T3 apps use), which refuses the MCP sign-in, so t3code-nvim keeps a second, narrower session for it: `t3code-nvim login --secrets` (or `:T3Login secrets`, or just say yes when asked). A linked machine's go to its T3 over SSH, with a session issued there. See *Secret requests* |
 | logic | one daemon, `t3code-nvim serve`, started on demand: polling, state, sends, SSH, signals |
 | UI | Neovim (`nvim/lua/t3`): a thread list, a chat and a reply buffer per thread |
 | inbox | a notifier pane per thread in a "T3 inbox" tab, which Zellij's attention tracker lists |
@@ -161,7 +161,7 @@ parent shows them as waiting until the last one ends.
 | `:T3Answer` `:T3Settle` `:T3Stop` `:T3Open` `:T3Verbose` `:T3More` | act on the chat you're in |
 | `:T3Attach <file>` / `:T3Paste` | attach a file / the clipboard image to the reply |
 | `:T3Login` | sign t3code-nvim in (opens the approval page) |
-| `:T3Login secrets` | create t3code-nvim's T3 session for answering secret requests (no browser) |
+| `:T3Login secrets` | create t3code-nvim's T3 session for answering secret requests (no browser); in a chat, on its thread's machine |
 | `:T3Term [thread]` | the terminal session of the chat you're in, the list's thread, or `[thread]` (`<env>:<id>`, or an id on the chat's machine) |
 | `:T3AskDemo [long]` | the question form on fake questions (`long`: ten of them); answers are shown, not sent |
 
@@ -365,7 +365,17 @@ So t3code-nvim holds a second credential, used only for these cards:
   Unix socket, and from there to T3 (`ws://127.0.0.1`). In the daemon it is a `Secret` that
   never prints and is zeroed when dropped. Nothing logs it or writes it to disk (the daemon's
   end-to-end test checks every file it leaves behind).
-- **Which cards:** this machine's. A linked machine's T3 isn't reachable over the RPC with the
-  local session, so its cards are answered in the T3 app (`:T3Open`); t3code-nvim says so.
-  Open cards are the ones the chat shows unanswered, so `A` in the list finds them once the
-  thread's chat has been opened.
+- **Which cards:** any machine's. Open cards are the ones the chat shows unanswered, so `A` in
+  the list finds them once the thread's chat has been opened.
+- **Linked machines:** the local T3 doesn't pass the RPC on, so a linked machine's cards go to
+  that machine's T3 over SSH, the way its images and terminals do (`hosts.json` for the host
+  name). The daemon reads where T3 listens from that machine's
+  `~/.t3/userdata/server-runtime.json` (`$T3CODE_HOME`) and connects through `ssh -W` (so the
+  server needs `AllowTcpForwarding`, which is on by default). The session is issued there, over
+  ssh, with the same scopes: `t3 auth session issue` with T3's own `~/.t3/bin/t3`, else `t3` on
+  the `PATH`, else the newest `~/.t3/runtime/versions/*/t3`. It shows in that T3's Settings →
+  Access as "t3code-nvim on <this machine> (secret requests)", and is kept here as
+  `rpc-token.<environment id>` beside `rpc-token`. You are offered to create it the first
+  time you answer one of its cards, or run `:T3Login secrets` in one of its chats.
+  (`t3code-nvim login --secrets` makes this machine's only.) The value travels inside the ssh
+  connection to that machine's `127.0.0.1`.

@@ -36,7 +36,8 @@ pub enum ErrorKind {
     /// A T3 tool failed; see `tool` and the message.
     T3,
     /// Answering a secret request needs t3code-nvim's own T3 session (T3's WebSocket RPC
-    /// refuses the MCP sign-in), and there is none or T3 refused it; send `login{secrets}`.
+    /// refuses the MCP sign-in) on the thread's machine, and there is none or T3 refused it;
+    /// send `login{secrets, env}`.
     NeedSecretsLogin,
 }
 

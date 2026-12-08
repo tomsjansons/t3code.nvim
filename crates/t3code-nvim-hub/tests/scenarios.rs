@@ -2181,7 +2181,7 @@ fn secret_cards_are_read_and_answered_through_ops() {
 
     let eff = h.req_json(1, "secret.card", json!({"key": "L:t1", "item_id": "s1", "thread_id": "t1"}));
     let (corr, op) = the_op(&eff);
-    assert_eq!(op, Op::SecretCard { thread_id: "t1".into(), item_id: "s1".into() });
+    assert_eq!(op, Op::SecretCard { env: local(), thread_id: "t1".into(), item_id: "s1".into() });
     let card =
         json!({"item_id": "s1", "thread_id": "t1", "label": "GitHub token", "reason": "to push", "status": "pending"});
     let eff = h.input(InputKind::OpsResult { corr, result: Ok(card.to_string()), files: vec![] });
@@ -2194,8 +2194,8 @@ fn secret_cards_are_read_and_answered_through_ops() {
     );
     let (corr, op) = the_op(&eff);
     match &op {
-        Op::SecretAnswer { thread_id, item_id, answer } => {
-            assert_eq!((thread_id.as_str(), item_id.as_str()), ("t1", "s1"));
+        Op::SecretAnswer { env, thread_id, item_id, answer } => {
+            assert_eq!((env.id.as_str(), thread_id.as_str(), item_id.as_str()), ("L", "t1", "s1"));
             assert!(
                 matches!(answer, t3code_nvim_proto::secret::SecretAnswer::Save { secret: Some(s), .. } if s.expose() == "hunter2")
             );
@@ -2238,16 +2238,23 @@ fn secret_answers_are_checked_and_failures_keep_their_kind() {
 }
 
 #[test]
-fn linked_machines_secret_cards_are_refused() {
+fn linked_machines_secret_cards_go_to_that_machine() {
     let mut h = H::new();
     h.t3.threads.insert("R".into(), vec![row("t1", "running", "r1", t0())]);
     h.envs(vec![local(), remote()]);
     h.serve();
     h.connect(1, Role::Main);
     let eff = h.req_json(1, "secret.card", json!({"key": "R:t1", "item_id": "s1", "thread_id": "t1"}));
-    assert!(!eff.iter().any(|e| matches!(e, Effect::Ops { .. })));
-    let err = replies_to(&eff, 1).remove(0).unwrap_err();
-    assert!(err.message.contains("T3 app"), "{}", err.message);
+    assert_eq!(the_op(&eff).1, Op::SecretCard { env: remote(), thread_id: "t1".into(), item_id: "s1".into() });
+    let eff = h.req_json(
+        1,
+        "secret.answer",
+        json!({"key": "R:t1", "item_id": "s1", "thread_id": "t1", "answer": {"type": "decline"}}),
+    );
+    assert!(matches!(the_op(&eff).1, Op::SecretAnswer { env, .. } if env == remote()));
+    // its session is made there
+    let eff = h.req_json(1, "login", json!({"secrets": true, "env": "R"}));
+    assert_eq!(the_op(&eff).1, Op::LoginSecrets { env: Some(remote()) });
 }
 
 #[test]
@@ -2256,9 +2263,12 @@ fn login_secrets_is_its_own_op() {
     h.connect(1, Role::Main);
     let eff = h.req_json(1, "login", json!({"secrets": true}));
     let (corr, op) = the_op(&eff);
-    assert_eq!(op, Op::LoginSecrets);
+    assert_eq!(op, Op::LoginSecrets { env: None });
     let eff = h.input(InputKind::OpsResult { corr, result: Ok("created".into()), files: vec![] });
     assert_eq!(replies_to(&eff, 1), vec![Ok(json!({}))]);
+    // this machine's id is this machine
+    let eff = h.req_json(1, "login", json!({"secrets": true, "env": "L"}));
+    assert_eq!(the_op(&eff).1, Op::LoginSecrets { env: None });
     let eff = h.req_json(1, "login", json!({}));
     assert_eq!(the_op(&eff).1, Op::Login);
 }
