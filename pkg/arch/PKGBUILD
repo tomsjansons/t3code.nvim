@@ -3,7 +3,7 @@
 # Kept up to date by .github/workflows/release.yml: pkgver and sha256sums are rewritten on every
 # release. Install with paru as a PKGBUILD repo, see README.md "Install".
 pkgname=t3code-nvim-bin
-pkgver=0.6.0
+pkgver=0.7.0
 pkgrel=1
 pkgdesc="T3 Code in Neovim and Zellij: thread list, chat and inbox for the T3 server"
 arch=('x86_64')
@@ -15,7 +15,7 @@ provides=('t3code-nvim')
 conflicts=('t3code-nvim')
 options=('!debug')
 source=("$url/releases/download/v$pkgver/t3code-nvim-v$pkgver-x86_64-linux.tar.gz")
-sha256sums=('1539cf9d9c1d8073cfe8888b0bda426cdd78fd13e7797c60de5e5be423cc14ba')
+sha256sums=('bf534caf57f296ec4019360e3d504eb2ef63a2ecbb2dea3c7b6976d40f705b90')
 
 package() {
   cd "t3code-nvim-v$pkgver-x86_64-linux"
