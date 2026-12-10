@@ -52,6 +52,11 @@ local SNAPSHOTS = {
   { "web_search", { type = "web_search", text = "chrono FixedOffset docs" }, "- ⌕ chrono FixedOffset docs" },
   { "mcp_tool_titled", { type = "mcp_tool_call", title = "mcp__t3-code__t3_thread_list" }, "- ⚙ `t3_thread_list`" },
   { "dynamic_tool_json", { type = "dynamic_tool", text = '{"toolName": "Monitor", "input": {}}' }, "- ⚙ `Monitor`" },
+  { "send_to_user", { type = "dynamic_tool",
+      text = '{"toolName": "mcp__t3-code__send_to_user", "input": {"message": "Run this:\\n\\n```sh\\nls\\n```\\n"}}' },
+    "Run this:\n\n```sh\nls\n```\n" },
+  { "send_to_user_cut", { type = "dynamic_tool", text = '{"toolName": "mcp__t3-code__send_to_user", "input": {"mess' },
+    "- ⚙ `send_to_user`" },
   { "dynamic_tool_bare", { type = "dynamic_tool" }, "- ⚙ `dynamic_tool`" },
   { "subagent", { type = "subagent", title = "Explore the repo" }, "- ⇢ Explore the repo" },
   {
