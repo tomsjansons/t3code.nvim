@@ -49,19 +49,22 @@ impl<Tz: TimeZone> Hub<Tz> {
         self.cwds.known.insert(k, (at.to_string(), wt));
     }
 
-    /// The thread's listed row, if it says where the thread works: when the list gave
-    /// `worktreePath`, or the hub knows it for the row's `updatedAt`. `None`: read the thread.
+    /// The thread's listed row, if it names the thread's worktree: when the list gave a
+    /// `worktreePath`, or the hub knows one for the row's `updatedAt`. `None`: read the thread.
+    ///
+    /// Only a worktree is taken on trust. "No worktree" (a `null`, from the list or a
+    /// background read) means the project root, and is always confirmed by a full read
+    /// first: for threads on a linked machine it has been wrong while that read was right,
+    /// which put every terminal there in the project root.
     pub(crate) fn listed_row_with_cwd(&self, key: &ThreadKey) -> Option<Obj> {
         let row = self.listed_row(key)?;
-        if row.contains_key("worktreePath") {
+        if row.s("worktreePath").is_some_and(|s| !s.trim().is_empty()) {
             return Some(row.clone());
         }
         let (at, wt) = self.cwds.known.get(&(key.env().to_string(), key.thread().to_string()))?;
-        if at != row.st("updatedAt") {
-            return None;
-        }
+        let wt = wt.as_ref().filter(|_| at == row.st("updatedAt"))?;
         let mut row = row.clone();
-        row.insert("worktreePath".into(), wt.clone().map(Value::from).unwrap_or(Value::Null));
+        row.insert("worktreePath".into(), Value::from(wt.clone()));
         Some(row)
     }
 

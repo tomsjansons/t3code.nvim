@@ -1870,8 +1870,13 @@ fn term_open_runs_the_host_and_names_the_session() {
         replies_to(&eff, 1),
         vec![Ok(json!({"session": "t3@here-abc", "created": true, "attach": "zellij attach t3@here-abc"}))]
     );
-    // no worktree: the project root
+    // no worktree: confirmed by a read, then the project root
     h.req_json(1, "term.open", json!({"key": "L:t2"}));
+    assert!(h
+        .pending
+        .iter()
+        .any(|c| c.tool == "t3_thread_read" && c.lane == Lane::Interactive && c.args["threadId"] == "t2"));
+    h.serve();
     let (_, op) = h.ops.pop().unwrap();
     assert!(matches!(op, Op::TermOpen { cwd: Some(ref c), .. } if c == "/w"), "{op:?}");
     // a thread that changed since it was read (here: given a worktree) is read again in the background
@@ -2512,4 +2517,28 @@ fn an_open_parent_shows_its_children_working() {
     set_row(&mut h, "L", subagent("c", "p", "completed", 10));
     h.advance(3);
     assert_eq!(states(&events_to(&h.serve(), 1)), [State::Done]);
+}
+
+#[test]
+fn term_open_confirms_no_worktree_with_a_read() {
+    // the background read says "no worktree", but the thread has one by the time `t` is pressed
+    let mut h = H::new();
+    h.t3.threads.insert("R".into(), vec![row("t1", "completed", "r1", t0())]);
+    h.envs(vec![local(), remote()]);
+    h.serve();
+    h.t3.threads.get_mut("R").unwrap()[0].insert("worktreePath".into(), "/far/wt/t1".into());
+    h.connect(1, Role::Main);
+    h.req_json(1, "term.open", json!({"key": "R:t1"}));
+    assert!(
+        h.pending.iter().any(|c| c.tool == "t3_thread_read" && c.lane == Lane::Interactive),
+        "a cached null is not trusted"
+    );
+    h.serve();
+    let (_, op) = h.ops.pop().expect("an op");
+    assert!(matches!(op, Op::TermOpen { cwd: Some(ref c), .. } if c == "/far/wt/t1"), "{op:?}");
+    // a known worktree is used without asking again
+    h.req_json(1, "term.open", json!({"key": "R:t1"}));
+    assert!(!h.pending.iter().any(|c| c.tool == "t3_thread_read" && c.lane == Lane::Interactive));
+    let (_, op) = h.ops.pop().expect("an op");
+    assert!(matches!(op, Op::TermOpen { cwd: Some(ref c), .. } if c == "/far/wt/t1"), "{op:?}");
 }
