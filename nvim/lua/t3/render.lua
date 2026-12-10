@@ -346,6 +346,12 @@ function R.markdown(item, verbose)
     end
     local prefix = "mcp__t3-code__"
     if name:sub(1, #prefix) == prefix then name = name:sub(#prefix + 1) end
+    -- send_to_user is a message to the user mid-turn: show it as one, like the T3 app does
+    if name == "send_to_user" then
+      local ok, call = pcall(vim.json.decode, text)
+      local msg = ok and type(call) == "table" and type(call.input) == "table" and opt(call.input.message)
+      if msg then return R.trim_end(msg) .. cut .. "\n" end
+    end
     return "- ⚙ `" .. name .. "`"
   elseif typ == "subagent" then
     return "- ⇢ " .. first(title or (text == "" and "subagent" or text))
